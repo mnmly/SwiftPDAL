@@ -126,8 +126,8 @@ platformTargets += [
     // gdal-xcframework-builder / pdal-xcframework-builder.
     .binaryTarget(
         name: "gdal",
-        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r2/gdal.xcframework.zip",
-        checksum: "2d935c5a83f39e7cdde40116bf3fb1531b672911b3d60c785465a84723b9381c"
+        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r3/gdal.xcframework.zip",
+        checksum: "a04dc8eab1c24da0f9b9113df8907de737f15546c32ecddaf53dd721b07e9d63"
     ),
     // r5 rebuilds pdalcpp + pdalcpp-ios against PDAL's vendored
     // lazperf patched to match copclib's lazperf vtable layout
@@ -152,7 +152,7 @@ platformTargets += [
     // meaningful on iOS.
     .binaryTarget(
         name: "proj",
-        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r2/proj.xcframework.zip",
+        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r3/proj.xcframework.zip",
         checksum: "13cf2c5ecfad1aee5e7dd333752c44ba13b160ae8e29a08869c3ffbc3bbdda73"
     ),
 
