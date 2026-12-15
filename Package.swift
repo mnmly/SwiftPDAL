@@ -126,8 +126,8 @@ platformTargets += [
     // gdal-xcframework-builder / pdal-xcframework-builder.
     .binaryTarget(
         name: "gdal",
-        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r3/gdal.xcframework.zip",
-        checksum: "a04dc8eab1c24da0f9b9113df8907de737f15546c32ecddaf53dd721b07e9d63"
+        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.13.4-r1/gdal.xcframework.zip",
+        checksum: "804a344348ed40110d6ddec20337c46e9791feb9b8c87160787711f0c67195ae"
     ),
     // r5 rebuilds pdalcpp + pdalcpp-ios against PDAL's vendored
     // lazperf patched to match copclib's lazperf vtable layout
@@ -136,13 +136,13 @@ platformTargets += [
     // decompression. See pdal-xcframework-builder phase 1.5.
     .binaryTarget(
         name: "pdalcpp",
-        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/pdal-2.10.1-r1/pdalcpp.xcframework.zip",
-        checksum: "30fcd5e99f9ff365621763f78698878a545eafdf624629041cdf880fac950647"
+        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/pdal-2.10.2-r1/pdalcpp.xcframework.zip",
+        checksum: "3d204feded546434d59d50856964fed2a334af02c93df5518253fcc9ba2ef625"
     ),
     .binaryTarget(
         name: "pdalcpp-ios",
-        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/pdal-2.10.1-r1/pdalcpp-ios.xcframework.zip",
-        checksum: "343028724424a9cb5818b98b8a0fbb78db950fe9658207054eecacbaa142b2e3"
+        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/pdal-2.10.2-r1/pdalcpp-ios.xcframework.zip",
+        checksum: "da2aa2ab065474c70ee3e072765e30c2323b558ab9ea9be354caf8d6d30ff527"
     ),
 
     // PROJ ships as a separate xcframework (iOS-only) from
@@ -152,8 +152,8 @@ platformTargets += [
     // meaningful on iOS.
     .binaryTarget(
         name: "proj",
-        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.12.4-r3/proj.xcframework.zip",
-        checksum: "13cf2c5ecfad1aee5e7dd333752c44ba13b160ae8e29a08869c3ffbc3bbdda73"
+        url: "https://github.com/mnmly/gdal-xcframework-builder/releases/download/gdal-3.13.4-r1/proj.xcframework.zip",
+        checksum: "fc6cc40d7331d264b43812ab6cabdae24ee6f96878dc67e681bf7f7bacd87a81"
     ),
 
     // libE57Format packaged as a self-contained xcframework
@@ -163,13 +163,13 @@ platformTargets += [
     // Built by pdal-xcframework-builder/build_e57.sh.
     .binaryTarget(
         name: "E57Format",
-        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/libE57Format-3.3.0-r1/E57Format.xcframework.zip",
-        checksum: "a541174b97a821308046f8515ac3f914afea683a83e48a13923b2656a0877782"
+        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/libE57Format-3.5.0-r1/E57Format.xcframework.zip",
+        checksum: "e68c32058e59f354fb6a7be1434dbb8beed05c9945c46e33cdeaf3061e6fd4be"
     ),
     .binaryTarget(
         name: "E57Format-ios",
-        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/libE57Format-3.3.0-r1/E57Format-ios.xcframework.zip",
-        checksum: "5c466f2b1c4ac831d24f0d4ad6be28ecb6c24c19226a72f51e13c24c7a6541e1"
+        url: "https://github.com/mnmly/pdal-xcframework-builder/releases/download/libE57Format-3.5.0-r1/E57Format-ios.xcframework.zip",
+        checksum: "1189c856b2e00c42dcc38fce84ac93cdf880c258730686788336e429e828b34d"
     ),
 
     // C++ wrapper target for PDAL. Two source files:
