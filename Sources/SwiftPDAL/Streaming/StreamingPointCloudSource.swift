@@ -588,6 +588,33 @@ public struct StreamingOptions: Sendable {
     /// coverage. 256 px per chunk is a reasonable default for
     /// per-point density on a typical desktop display.
     public var targetChunkScreenSize: Float
+    /// Smallest on-screen size, in pixels, of a node's longest AABB axis at
+    /// which the node is still worth having resident; `0` (the default)
+    /// disables the bound.
+    ///
+    /// Without a bound the scorer only *ranks* nodes: every frustum-visible
+    /// node is a candidate and the budget is always filled, so a wide view of
+    /// a large file loads (and the renderer then draws) nodes far finer than
+    /// the screen can show. With a bound, a node whose projected size falls
+    /// below it is not a candidate at all — residency becomes error-bounded,
+    /// the budget a ceiling rather than a target — which shortens stream-in
+    /// and cuts the renderer's per-frame point count for wide views, and
+    /// leaves close-up views (where every resident node is large on screen)
+    /// unchanged.
+    ///
+    /// A COPC node holds roughly one point per 1/128 of its extent, so a node
+    /// projecting to `N` pixels has a point spacing of about `N / 128` pixels:
+    /// a bound of 128 stops refining once points are about a pixel apart, 64
+    /// at about half a pixel, 32 at a quarter. Lower values keep more
+    /// sub-pixel points for the renderer to average.
+    ///
+    /// The size is measured to the nearest point of the node's bounds (not
+    /// its centre), so a node the camera is inside always passes. The root is
+    /// exempt, so something is always resident, and ancestors of an admitted
+    /// node are still pulled in by ``enforceHierarchyResidency``. Adjustable
+    /// on a live source via
+    /// ``StreamingPointCloudSource/setMinimumChunkScreenSize(_:)``.
+    public var minimumChunkScreenSize: Float
     /// Per-point dimension names to stream alongside position+color, by name
     /// (standard LAS dims like `"Classification"`/`"Intensity"`, or custom
     /// Extra Bytes dimension names). **Opt-in:** empty (the default) preserves
@@ -704,6 +731,9 @@ public struct StreamingOptions: Sendable {
     ///   - decodeGateLimit: Explicit process-wide decode-gate cap, or `nil`
     ///     (default) to auto-size it to at least ``decodeConcurrency``.
     ///     See ``decodeGateLimit``.
+    ///   - minimumChunkScreenSize: Projected size in pixels below which a
+    ///     node is not wanted; `0` (default) disables the bound. See
+    ///     ``minimumChunkScreenSize``.
     public init(
         maxInFlightLoads: Int = 4,
         decodeConcurrency: Int = 4,
@@ -717,7 +747,8 @@ public struct StreamingOptions: Sendable {
         requestAllAvailableDimensions: Bool = false,
         enforceHierarchyResidency: Bool = true,
         alwaysResidentDepth: Int? = nil,
-        decodeGateLimit: Int? = nil
+        decodeGateLimit: Int? = nil,
+        minimumChunkScreenSize: Float = 0
     ) {
         self.maxInFlightLoads = maxInFlightLoads
         self.decodeConcurrency = decodeConcurrency
@@ -732,6 +763,7 @@ public struct StreamingOptions: Sendable {
         self.enforceHierarchyResidency = enforceHierarchyResidency
         self.alwaysResidentDepth = alwaysResidentDepth
         self.decodeGateLimit = decodeGateLimit
+        self.minimumChunkScreenSize = minimumChunkScreenSize
     }
 }
 
@@ -890,6 +922,17 @@ public protocol StreamingPointCloudSource: AnyObject, Sendable {
     ///   longest AABB axis.
     func setTargetChunkScreenSize(_ pixels: Float)
 
+    /// Change the error bound on a live source — no restart or re-open. Takes
+    /// effect on the next residency tick's re-score: nodes that now fall below
+    /// the bound leave through the normal eviction hysteresis, nodes that now
+    /// pass it are scheduled. `0` disables the bound; negative values are
+    /// treated as `0`. A default no-op is provided;
+    /// ``CopcStreamingPointCloudSource`` overrides. See
+    /// ``StreamingOptions/minimumChunkScreenSize``.
+    ///
+    /// - Parameter pixels: New minimum on-screen node size, in pixels.
+    func setMinimumChunkScreenSize(_ pixels: Float)
+
     /// Swap the wanted-set construction strategy on a live source — no restart
     /// or re-open. Takes effect on the next residency tick's re-score.
     /// A default no-op is provided; ``CopcStreamingPointCloudSource`` overrides.
@@ -990,6 +1033,9 @@ public extension StreamingPointCloudSource {
     /// Default no-op: a source that doesn't distinguish a slot budget simply
     /// ignores it. See ``setBudget(slots:)``.
     func setBudget(slots: Int) {}
+
+    /// Default no-op. See ``setMinimumChunkScreenSize(_:)``.
+    func setMinimumChunkScreenSize(_ pixels: Float) {}
 
     /// Default no-op. See ``setResidencyPolicy(_:)``.
     func setResidencyPolicy(_ policy: ResidencyPolicy) {}
@@ -2056,6 +2102,13 @@ public final class CopcStreamingPointCloudSource: StreamingPointCloudSource, @un
         Task { await driver.setTargetScreenSize(pixels) }
     }
 
+    public func setMinimumChunkScreenSize(_ pixels: Float) {
+        // Loosening the bound grows the wanted set, so treat it like a
+        // resubmit for pre-roll loops.
+        settleBox.markUnsettled()
+        Task { await driver.setMinimumChunkScreenSize(pixels) }
+    }
+
     public func setResidencyPolicy(_ policy: ResidencyPolicy) {
         // A policy change can grow the wanted set (e.g. distanceOnly admits
         // off-frustum chunks), so treat it like a resubmit for pre-roll loops.
@@ -2389,6 +2442,16 @@ actor StreamingDriver {
         let clamped = max(v, 1)
         guard clamped != currentTargetScreenSize else { return }
         currentTargetScreenSize = clamped
+        cachedViews = []   // force a wanted-set recompute next tick
+    }
+
+    /// Change the error bound at runtime. Re-scores next tick; resident
+    /// chunks are untouched until they fall out of the new wanted set. See
+    /// ``StreamingOptions/minimumChunkScreenSize``.
+    func setMinimumChunkScreenSize(_ v: Float) {
+        let clamped = max(v, 0)
+        guard clamped != options.minimumChunkScreenSize else { return }
+        options.minimumChunkScreenSize = clamped
         cachedViews = []   // force a wanted-set recompute next tick
     }
 
@@ -2797,7 +2860,11 @@ actor StreamingDriver {
         // produce a depth-ASC load order so coarse coverage arrives
         // before any leaf-depth detail during streaming-in. Every node is a
         // candidate here, so the pre-clamp demand is the whole file's slot cost.
-        if totalNodeSlots <= budget {
+        //
+        // Not taken under an error bound: the bound says finer-than-visible
+        // nodes are unwanted whether or not there is room for them.
+        let minimumScreenSize = max(options.minimumChunkScreenSize, 0)
+        if minimumScreenSize <= 0, totalNodeSlots <= budget {
             lastTickCandidates = nodes.count
             lastTickFrustumVisible = 0
             let ordered = nodes.sorted { $0.id.depth < $1.id.depth }.map(\.id)
@@ -2873,6 +2940,28 @@ actor StreamingDriver {
             return 1 / (1 + err)
         }
 
+        // Error bound (``StreamingOptions/minimumChunkScreenSize``): a node is
+        // only a candidate while it projects at least `minimumScreenSize`
+        // pixels in some view. Unlike `score`, which ranks by distance to the
+        // node's centre, this measures to the nearest point of its bounds —
+        // the largest the node appears anywhere — so a big node the camera
+        // stands inside or beside is never ruled out by its far-off centre.
+        // The root always passes, so a cloud too distant to resolve still
+        // shows its coarsest level.
+        func passesErrorBound(_ node: NodeMeta) -> Bool {
+            if minimumScreenSize <= 0 || node.id.depth == 0 { return true }
+            for e in evals {
+                if e.isOrthographic {
+                    if node.extent * e.pixelScale >= minimumScreenSize { return true }
+                } else {
+                    let nearest = simd_clamp(e.position, node.minXYZ, node.maxXYZ)
+                    let distance = simd_length(nearest - e.position)
+                    if node.extent * e.pixelScale >= minimumScreenSize * distance { return true }
+                }
+            }
+            return false
+        }
+
         // Pre-clamp demand: total slot cost of the candidate set that could feed
         // the wanted set BEFORE the budget clamps it — the frustum-visible nodes
         // (every node under .distanceOnly and the whole-file shortcut above). The
@@ -2888,7 +2977,7 @@ actor StreamingDriver {
         switch options.residencyPolicy {
         case .distanceOnly:
             // No frustum gate — everything is a candidate; score = best over views.
-            for node in nodes {
+            for node in nodes where passesErrorBound(node) {
                 var best: Float = 0
                 for e in evals { best = max(best, score(node, in: e)) }
                 let slots = slotCost(node.pointCount)
@@ -2900,7 +2989,7 @@ actor StreamingDriver {
             // that actually see it (fall back to best overall if none — only
             // possible for a node placed in `hidden`, where score is unused
             // for admission ordering until the halo pass).
-            for node in nodes {
+            for node in nodes where passesErrorBound(node) {
                 var best: Float = 0
                 var seen = false
                 for e in evals where e.planes.intersects(min: node.minXYZ, max: node.maxXYZ) {
