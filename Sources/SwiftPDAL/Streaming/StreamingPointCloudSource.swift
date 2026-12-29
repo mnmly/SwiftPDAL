@@ -961,17 +961,27 @@ public protocol StreamingPointCloudSource: AnyObject, Sendable {
     /// Retarget the QoS of the LAZ decode worker pool on a live source — no
     /// restart or re-open.
     ///
-    /// Decode workers default to ``TaskPriority/utility`` so the OS parks them
-    /// on E-cores and they never contend with the render loop for P-cores
-    /// during interactive playback. That trade is wrong for an **offline**
-    /// export: there's no live render loop to protect, and the per-frame
-    /// residency pre-roll waits on the decode backlog draining — on E-cores it
-    /// drains far too slowly (a multi-thousand-node backlog can miss a 20 s
-    /// pre-roll budget every frame). Hosts raise this to
-    /// ``TaskPriority/high``/``userInitiated`` for the duration of an export so
-    /// decode runs on P-cores, then restore ``TaskPriority/utility``. It's kept
-    /// export-*gated* rather than always-P-cores precisely because live
-    /// playback must not steal P-cores from rendering.
+    /// Decode workers default to ``TaskPriority/utility`` so the OS keeps them
+    /// off the fastest cores and they cannot contend with a host's render
+    /// loop. That is the safe default for a host this library knows nothing
+    /// about, and it costs decode throughput: on an 18-core Apple silicon Mac
+    /// a view streamed in roughly twice as fast at
+    /// ``TaskPriority/userInitiated``.
+    ///
+    /// Raise it when the faster cores are free to use:
+    ///
+    /// - **Offline export.** There is no live render loop to protect, and the
+    ///   per-frame residency pre-roll waits on the decode backlog draining;
+    ///   at utility a multi-thousand-node backlog can miss a 20 s pre-roll
+    ///   budget every frame.
+    /// - **Interactive hosts that bound their per-frame work.** A host that
+    ///   holds off calling ``pollLatest()`` while it still has more chunks
+    ///   than it can upload in the next few frames is not slowed by a faster
+    ///   decode; one that polls every frame regardless can stall its render
+    ///   thread when chunks arrive in bulk. Check frame pacing on the smallest machine you target —
+    ///   with few cores the workers and the render loop share them.
+    ///
+    /// Restore ``TaskPriority/utility`` whenever rendering has to win.
     ///
     /// A default no-op implementation is provided so existing conformers stay
     /// source-compatible; ``CopcStreamingPointCloudSource`` overrides it.
