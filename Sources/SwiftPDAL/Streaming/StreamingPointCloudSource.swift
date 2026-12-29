@@ -549,9 +549,18 @@ public enum ResidencyPolicy: Equatable, Sendable {
 
 /// Configuration for ``CopcStreamingPointCloudSource``.
 public struct StreamingOptions: Sendable {
-    /// Maximum chunks scheduled for decode per driver tick. Acts as the
-    /// per-tick work budget; the actual parallelism is bounded by
-    /// ``decodeConcurrency``.
+    /// Maximum nodes scheduled for decode at any one time: those queued for a
+    /// worker plus those being decoded.
+    ///
+    /// The queue is topped up as decodes finish, so this bounds how much work
+    /// is committed ahead of the camera, not how fast a view streams in.
+    /// Whenever the wanted set changes, everything still queued is dropped
+    /// and rescheduled in the new priority order, so a larger value does not
+    /// make the stream lag the camera. Prefetch clusters need room to form:
+    /// about `16 × decodeConcurrency` lets every worker read a full cluster
+    /// of adjacent nodes at once, and smaller values shrink the clusters
+    /// (down to single-node reads) to keep all workers fed. The actual
+    /// parallelism is bounded by ``decodeConcurrency``.
     public var maxInFlightLoads: Int
     /// Number of independent COPC ``FileReader`` instances opened against
     /// the file. Each reader owns its own `fstream`, so up to this many
@@ -711,7 +720,7 @@ public struct StreamingOptions: Sendable {
     /// Create a configuration.
     ///
     /// - Parameters:
-    ///   - maxInFlightLoads: Per-tick scheduling cap.
+    ///   - maxInFlightLoads: Cap on nodes queued or decoding at once.
     ///   - decodeConcurrency: Reader-pool size; max simultaneous decoders.
     ///   - lodMode: LOD assignment strategy.
     ///   - prefetchRoot: Block on coarse nodes during first poll.
@@ -1447,6 +1456,16 @@ final class JobQueue: @unchecked Sendable {
         }
     }
 
+    /// Remove every queued cluster and return its IDs, in queue order.
+    /// Clusters a worker has already popped are not affected.
+    func drainPending() -> [ChunkID] {
+        lock.withLock {
+            let ids = pending.flatMap { $0 }
+            pending.removeAll(keepingCapacity: true)
+            return ids
+        }
+    }
+
     /// Drop the given IDs from any pending clusters. Removing an ID shrinks
     /// its cluster; an emptied cluster disappears. Already-popped clusters
     /// (in-flight on a worker) are not affected.
@@ -1491,7 +1510,7 @@ final class JobQueue: @unchecked Sendable {
 /// A detached driver `Task` wakes at
 /// ``StreamingOptions/driverTickInterval``, scores nodes against the
 /// latest camera + budget, dispatches up to
-/// ``StreamingOptions/maxInFlightLoads`` loads per tick (running them in
+/// ``StreamingOptions/maxInFlightLoads`` loads at a time (running them in
 /// batches of ``StreamingOptions/decodeConcurrency`` in parallel), and
 /// publishes residency deltas to a lock-protected queue that
 /// ``pollLatest()`` drains.
@@ -1946,7 +1965,13 @@ public final class CopcStreamingPointCloudSource: StreamingPointCloudSource, @un
                         // node from "pending" to "in-flight" in the decode
                         // telemetry (``decodeStats()``); the matching
                         // decrement happens in `completeLoad`.
-                        await driver.beginDecode(id: id)
+                        //
+                        // A node cancelled after its cluster was popped (the
+                        // view moved on) is skipped here, before any decode.
+                        guard await driver.beginDecode(id: id) else {
+                            StreamingDecodeGate.shared.release()
+                            continue
+                        }
                         let chunk = StreamingDriver.decodeAndPack(
                             reader: handleBox.reader,
                             slot: slotIndex,
@@ -2377,6 +2402,10 @@ actor StreamingDriver {
     /// demand to the settle box without re-scoring. See
     /// ``CopcStreamingPointCloudSource/residencyDemandSlots``.
     private var cachedDemandSlots: Int = 0
+    /// Index into ``cachedWantedSorted`` of the first node the scheduler has
+    /// not yet been able to queue; everything before it is resident, in
+    /// flight or resolved. Reset whenever that stops being true.
+    private var scheduleCursor: Int = 0
 
     init(
         handle: SendableCopcReader,
@@ -2473,9 +2502,13 @@ actor StreamingDriver {
     }
 
     /// Worker hook: a node moved from the pending queue into active decode.
-    func beginDecode(id: ChunkID) {
-        if closed { return }
+    /// - Returns: `false` when the node has been cancelled since it was
+    ///   scheduled; the worker must then skip it and not report a completion.
+    func beginDecode(id: ChunkID) -> Bool {
+        if closed { return false }
+        guard inFlight.contains(id) else { return false }
         if decoding.insert(id).inserted { statsBox.decodeBegan() }
+        return true
     }
 
     func cancel(_ ids: [ChunkID]) {
@@ -2490,6 +2523,7 @@ actor StreamingDriver {
         for id in ids { inFlight.remove(id) }
         if pendingCancelled > 0 { statsBox.cancelledPending(pendingCancelled) }
         jobs.remove(set)
+        scheduleCursor = 0
     }
 
     func shutdown() {
@@ -2518,6 +2552,13 @@ actor StreamingDriver {
             statsBox.decodeEnded(points: chunk?.totalPointCount ?? 0, success: chunk != nil)
         }
         let wasInFlight = inFlight.remove(id) != nil
+        // Top the queue up as it drains instead of waiting for the next tick,
+        // so workers stay busy however short the queue is kept.
+        defer {
+            if inFlight.count * 2 <= options.maxInFlightLoads, scheduleLoads(resolvingAllEmptyNodes: false).markedEmpty {
+                flushPending()
+            }
+        }
         guard wasInFlight, let chunk else { return }
         guard options.enforceHierarchyResidency else {
             markResident(id)
@@ -2529,6 +2570,118 @@ actor StreamingDriver {
         // chunk until its parent is resident, then release parent-first.
         pendingResident[id] = chunk
         flushPending()
+    }
+
+    /// Drop every load that has been scheduled but not started, because the
+    /// wanted set just changed: all of what is still queued (the scheduler
+    /// re-queues what is still wanted, in the new priority order), and
+    /// whatever a worker has already popped but not begun decoding and is no
+    /// longer wanted. Decodes already running finish and are published as
+    /// before, so the eviction hysteresis still sees them.
+    private func cancelUnstartedLoads(keeping wanted: Set<ChunkID>) {
+        var cancelled = 0
+        for id in jobs.drainPending() where !decoding.contains(id) && inFlight.remove(id) != nil {
+            cancelled += 1
+        }
+        for id in inFlight where !decoding.contains(id) && !wanted.contains(id) {
+            inFlight.remove(id)
+            cancelled += 1
+        }
+        if cancelled > 0 { statsBox.cancelledPending(cancelled) }
+        scheduleCursor = 0
+    }
+
+    /// Whether decoded chunks are piling up unconsumed. If the consumer isn't
+    /// draining the publish queue (stalled frame loop, memory pressure),
+    /// scheduling more decodes is pure memory growth.
+    private var publishBacklogIsFull: Bool {
+        // Convert the slot budget back to an approximate host-memory figure to
+        // size the backlog cap (clamped to [64 MB, 512 MB]). Saturate to
+        // Int.max instead of trapping when the budget is effectively unbounded
+        // (`.max` slots): the clamp collapses it to 512 MB either way.
+        let budgetBytesApprox = budgetSlots
+            .multipliedReportingOverflow(by: pointsPerBatch * budgetBytesPerPoint)
+        let budgetBytesEquiv = budgetBytesApprox.overflow ? Int.max : budgetBytesApprox.partialValue
+        let backlogCap = min(max(64 << 20, budgetBytesEquiv / 4), 512 << 20)
+        return queue.pendingAddedBytes >= backlogCap
+    }
+
+    /// Queue decode jobs for wanted, non-resident nodes in load-priority
+    /// order (best first per the wanted-set scorer; coarse-first in
+    /// whole-file mode) until ``StreamingOptions/maxInFlightLoads`` are in
+    /// flight. Persistent worker tasks consume the queue; completed chunks
+    /// publish to ``UpdateQueue`` from ``completeLoad(id:chunk:)``, so a slow
+    /// decode does not stall subsequent ticks.
+    ///
+    /// - Parameter resolvingAllEmptyNodes: the tick passes `true` to walk the
+    ///   whole wanted order, so every empty node is resolved even when the
+    ///   queue is full. A top-up between ticks passes `false` and continues
+    ///   from where the last pass stopped.
+    /// - Returns: how many loads were queued and whether any empty node was
+    ///   marked resident (the caller then releases held children).
+    private func scheduleLoads(resolvingAllEmptyNodes: Bool) -> (scheduled: Int, markedEmpty: Bool) {
+        if publishBacklogIsFull { return (0, false) }
+        let wantedOrdered = cachedWantedSorted
+        let room = max(0, options.maxInFlightLoads - inFlight.count)
+        var index = resolvingAllEmptyNodes ? 0 : min(scheduleCursor, wantedOrdered.count)
+        if room == 0, !resolvingAllEmptyNodes { return (0, false) }
+
+        var toLoad: [ChunkID] = []
+        var markedEmpty = false
+        var firstUnscheduled: Int?
+        toLoad.reserveCapacity(room)
+        while index < wantedOrdered.count {
+            let id = wantedOrdered[index]
+            index += 1
+            if resident[id] != nil { continue }
+            if inFlight.contains(id) { continue }
+            // A 0-point node carries no geometry: `read_node` returns 0 points, so
+            // `decodeAndPack` yields nil and the node can never become resident via
+            // the normal decode path. Left alone it blocks the "all wanted
+            // resident" settle check forever AND orphans its real children in
+            // `pendingResident` (they wait for this parent to land). Resolve it up
+            // front instead of scheduling a decode that returns nil every tick:
+            // mark it resident with an empty entry (publishes no queue delta, so
+            // the consumer has nothing to upload) so the settle check passes and
+            // `flushPending` releases its held children. Done regardless of the
+            // `maxInFlightLoads` cap since it schedules no decode work.
+            if let idx = nodeIndexByID[id], nodes[idx].pointCount == 0 {
+                markResident(id)
+                markedEmpty = true
+                continue
+            }
+            if toLoad.count == room {
+                if firstUnscheduled == nil { firstUnscheduled = index - 1 }
+                if resolvingAllEmptyNodes { continue }
+                break
+            }
+            toLoad.append(id)
+        }
+        scheduleCursor = firstUnscheduled ?? index
+        if toLoad.isEmpty { return (0, markedEmpty) }
+
+        for id in toLoad { inFlight.insert(id) }
+        statsBox.scheduled(toLoad.count)
+        // Group the load-priority-ordered nodes into offset-adjacent clusters so
+        // a worker can prefetch each cluster's compressed blocks in one coalesced
+        // read instead of one seek / round-trip per node. Clustering preserves
+        // load priority (clusters ordered by their best member). See ``NodePrefetch``.
+        let toLoadNodes = toLoad.compactMap { id -> (id: ChunkID, offset: UInt64, size: Int)? in
+            guard let idx = nodeIndexByID[id] else { return nil }
+            let n = nodes[idx]
+            return (id, n.offset, n.byteSize)
+        }
+        // A cluster is popped by one worker, so with a short queue full-size
+        // clusters would leave most workers idle: keep them small enough that
+        // the in-flight allowance spreads over every worker twice.
+        let nodesPerWorker = options.maxInFlightLoads / max(1, options.decodeConcurrency)
+        let clusters = NodePrefetch.cluster(
+            toLoadNodes,
+            gapBytes: NodePrefetch.gapBytes(isRemote: isRemote),
+            maxNodes: min(NodePrefetch.maxNodesPerCluster, max(1, nodesPerWorker / 2))
+        )
+        jobs.enqueue(clusters)
+        return (toLoad.count, markedEmpty)
     }
 
     /// Mark `id` resident and maintain the parent's resident-child count.
@@ -2687,6 +2840,7 @@ actor StreamingDriver {
             cachedCandidates = lastTickCandidates
             wantedCacheMisses &+= 1
             wasCacheMiss = true
+            cancelUnstartedLoads(keeping: wanted)
         }
         lastTickWanted = wanted.count
         lastTickResident = resident.count
@@ -2770,59 +2924,21 @@ actor StreamingDriver {
             queue.enqueue(added: [], removed: tickRemoved)
         }
 
-        // 3. Enqueue new decode jobs in load-priority order (best chunks
-        //    first per the wanted-set scorer; coarse-first under
-        //    whole-file mode). Cap at maxInFlightLoads per tick.
-        //    Persistent worker tasks consume the queue; completed
-        //    chunks publish to ``UpdateQueue`` from
-        //    ``completeLoad(id:chunk:)``, so a slow decode does not
-        //    stall subsequent ticks.
-        // Backpressure: if the consumer isn't draining the publish queue
-        // (stalled frame loop, memory pressure), stop scheduling decodes —
-        // decoded-but-unconsumed chunks are pure memory growth. Resumes
-        // automatically on the next tick after a drain. Counts as an
+        // 3. Queue new decode jobs, best first, up to the in-flight cap; see
+        //    ``scheduleLoads(resolvingAllEmptyNodes:)``.
+        // Backpressure: while decoded chunks wait unconsumed, schedule nothing.
+        // Resumes automatically on the next tick after a drain. Counts as an
         // active tick (not idle): work is pending behind the consumer's
         // drain, so we want to retry at the fast cadence and resume
         // promptly once the queue drains, rather than backing off while
         // genuinely busy.
-        // Convert the slot budget back to an approximate host-memory figure to
-        // size the backlog cap (clamped to [64 MB, 512 MB]). Saturate to
-        // Int.max instead of trapping when the budget is effectively unbounded
-        // (`.max` slots): the clamp collapses it to 512 MB either way.
-        let budgetBytesApprox = budgetSlots
-            .multipliedReportingOverflow(by: pointsPerBatch * budgetBytesPerPoint)
-        let budgetBytesEquiv = budgetBytesApprox.overflow ? Int.max : budgetBytesApprox.partialValue
-        let backlogCap = min(max(64 << 20, budgetBytesEquiv / 4), 512 << 20)
-        if queue.pendingAddedBytes >= backlogCap { publishSettle(); return true }
+        if publishBacklogIsFull { publishSettle(); return true }
 
-        var toLoad: [ChunkID] = []
-        var markedEmpty = false
-        toLoad.reserveCapacity(options.maxInFlightLoads)
-        for id in wantedOrdered {
-            if resident[id] != nil { continue }
-            if inFlight.contains(id) { continue }
-            // A 0-point node carries no geometry: `read_node` returns 0 points, so
-            // `decodeAndPack` yields nil and the node can never become resident via
-            // the normal decode path. Left alone it blocks the "all wanted
-            // resident" settle check forever AND orphans its real children in
-            // `pendingResident` (they wait for this parent to land). Resolve it up
-            // front instead of scheduling a decode that returns nil every tick:
-            // mark it resident with an empty entry (publishes no queue delta, so
-            // the consumer has nothing to upload) so the settle check passes and
-            // `flushPending` releases its held children. Done regardless of the
-            // `maxInFlightLoads` cap since it schedules no decode work.
-            if let idx = nodeIndexByID[id], nodes[idx].pointCount == 0 {
-                markResident(id)
-                markedEmpty = true
-                continue
-            }
-            if toLoad.count == options.maxInFlightLoads { continue }
-            toLoad.append(id)
-        }
+        let (scheduled, markedEmpty) = scheduleLoads(resolvingAllEmptyNodes: true)
         // Newly-resident empties may have unblocked children queued in
         // `pendingResident` — release them before publishing this tick's settle.
         if markedEmpty { flushPending() }
-        if toLoad.isEmpty {
+        if scheduled == 0 {
             // Nothing new to schedule this tick — still "active" if the
             // wanted set changed, something was evicted, or wanted chunks
             // remain non-resident (queued behind the maxInFlightLoads cap
@@ -2831,22 +2947,6 @@ actor StreamingDriver {
             publishSettle()
             return wasCacheMiss || !tickRemoved.isEmpty || markedEmpty || pendingWantedWork
         }
-        for id in toLoad { inFlight.insert(id) }
-        statsBox.scheduled(toLoad.count)
-        // Group the load-priority-ordered nodes into offset-adjacent clusters so
-        // a worker can prefetch each cluster's compressed blocks in one coalesced
-        // read instead of one seek / round-trip per node. Clustering preserves
-        // load priority (clusters ordered by their best member). See ``NodePrefetch``.
-        let toLoadNodes = toLoad.compactMap { id -> (id: ChunkID, offset: UInt64, size: Int)? in
-            guard let idx = nodeIndexByID[id] else { return nil }
-            let n = nodes[idx]
-            return (id, n.offset, n.byteSize)
-        }
-        let clusters = NodePrefetch.cluster(
-            toLoadNodes,
-            gapBytes: NodePrefetch.gapBytes(isRemote: isRemote)
-        )
-        jobs.enqueue(clusters)
         // Just scheduled loads → wanted chunks are still non-resident / in flight,
         // so this publishes settled == false.
         publishSettle()

@@ -567,7 +567,15 @@ private func nearCornerView(for bounds: Bounds, originShift: SIMD3<Double>) -> (
             residentCount += u.added.count
             residentCount -= u.removed.count
         }
-        if residentCount >= 5 { break }
+        // Wait for the whole view, not just the first few chunks: loads still
+        // queued when the camera leaves are cancelled, so only chunks that
+        // actually became resident can be evicted in phase 2.
+        let snap = await source._debugSnapshot()
+        if snap.wanted > 0, snap.resident == snap.wanted, snap.inFlight == 0 { break }
+    }
+    if let u = source.pollLatest() {
+        residentCount += u.added.count
+        residentCount -= u.removed.count
     }
     #expect(residentCount > 0, "phase 1 should have loaded chunks")
 
